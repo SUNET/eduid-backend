@@ -1,3 +1,4 @@
+from copy import deepcopy
 from http import HTTPStatus
 from typing import Any
 
@@ -7,9 +8,12 @@ from werkzeug.test import TestResponse
 
 from eduid.common.models.saml2 import EduidAuthnContextClass
 from eduid.userdb.credentials.external import TrustFramework
+from eduid.userdb.fixtures.fido_credentials import webauthn_credential
 from eduid.userdb.idp import IdPUser
 from eduid.vccs.client import VCCSClient
 from eduid.webapp.common.api.testing import CSRFTestClient
+from eduid.webapp.common.authn.tests.test_fido_tokens import SAMPLE_WEBAUTHN_REQUEST
+from eduid.webapp.common.authn.webauthn import encode_user_handle
 from eduid.webapp.common.session.namespaces import MfaAction, RequestRef
 from eduid.webapp.common.session.redis_session import SessionOutOfSync
 from eduid.webapp.common.session.testing import force_session_conflict_on_post
@@ -156,3 +160,55 @@ class TestMfaAuthGrantConsumption(IdPAPITests):
         again = self._post_mfa(device, target, ref)
         assert again.json is not None
         assert not again.json["payload"].get("finished")
+
+
+class TestMfaAuthPasskeyUser(IdPAPITests):
+    """Finding the user of a passkey login without an SSO session or known device"""
+
+    def _add_credential(self, keyhandle: str = webauthn_credential.keyhandle) -> None:
+        self.add_test_user_security_key(credential=webauthn_credential.model_copy(update={"keyhandle": keyhandle}))
+
+    def _post_passkey(self, user_handle: str | None) -> tuple[dict[str, Any], str | None]:
+        """Return the response payload, and the eppn of the user that the response was handed to for verification"""
+        check_webauthn = self.mocker.patch("eduid.webapp.idp.views.mfa_auth._check_webauthn", return_value=None)
+        webauthn_response: dict[str, Any] = deepcopy(SAMPLE_WEBAUTHN_REQUEST)
+        if user_handle is not None:
+            webauthn_response["response"]["userHandle"] = user_handle
+
+        _ref_result = self._get_login_ref(self.browser, self.saml2_client, None, False, None)
+        assert isinstance(_ref_result, tuple)
+        with self.session_cookie_anon(self.browser) as client:
+            with self.app.test_request_context():
+                with client.session_transaction() as sess:
+                    data = {"ref": _ref_result[0], "csrf_token": sess.get_csrf_token()}
+                response = client.post("/mfa_auth", json={**data, "webauthn_response": webauthn_response})
+        assert response.json is not None
+        payload = {k: v for k, v in response.json["payload"].items() if k != "csrf_token"}
+        user = check_webauthn.call_args.args[2] if check_webauthn.called else None
+        return payload, user.eppn if user else None
+
+    def test_user_found_by_user_handle(self) -> None:
+        # a keyhandle that can not be used to find the user
+        self._add_credential(keyhandle="other")
+        _, eppn = self._post_passkey(encode_user_handle(self.test_user.eppn))
+        assert eppn == self.test_user.eppn
+
+    def test_no_user_handle(self) -> None:
+        self._add_credential(keyhandle=SAMPLE_WEBAUTHN_REQUEST["rawId"])  # type: ignore[arg-type]
+        payload, eppn = self._post_passkey(None)
+        assert payload == {"message": "login.credential_not_found"}
+        assert eppn is None
+
+    @pytest.mark.parametrize("handle_eppn", ["hubba-bubba", "hubba-nobod", "johnsmith@example.com"])
+    def test_same_answer_if_the_user_exists_or_not(self, handle_eppn: str) -> None:
+        # hubba-bubba and the e-mail address belong to the test user, who does not have the credential
+        payload, eppn = self._post_passkey(encode_user_handle(handle_eppn))
+        assert payload == {"message": "login.credential_not_found"}
+        assert eppn is None
+
+    def test_user_handle_of_a_user_without_the_credential(self) -> None:
+        # the credential is registered, but on another user than the one the user handle names
+        self._add_credential(keyhandle=SAMPLE_WEBAUTHN_REQUEST["rawId"])  # type: ignore[arg-type]
+        payload, eppn = self._post_passkey(encode_user_handle("hubba-baar"))
+        assert payload == {"message": "login.credential_not_found"}
+        assert eppn is None

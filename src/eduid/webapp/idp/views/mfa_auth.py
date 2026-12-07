@@ -11,10 +11,12 @@ from eduid.common.misc.timeutil import utc_now
 from eduid.common.models.saml2 import EduidAuthnContextClass
 from eduid.userdb import User
 from eduid.userdb.credentials import Credential
+from eduid.userdb.idp import IdPUser
 from eduid.webapp.common.api.decorators import MarshalWith, UnmarshalWith
 from eduid.webapp.common.api.messages import FluxData, error_response, success_response
 from eduid.webapp.common.api.schemas.models import FluxSuccessResponse
 from eduid.webapp.common.authn import fido_tokens
+from eduid.webapp.common.authn.webauthn import get_user_handle
 from eduid.webapp.common.session import session
 from eduid.webapp.common.session.namespaces import MfaAction, RequestRef
 from eduid.webapp.idp.app import current_idp_app as current_app
@@ -54,13 +56,10 @@ def mfa_auth(
         user = lookup_user(_eppn)
     elif webauthn_response:
         current_app.logger.debug(f"Received WebAuthn response ({webauthn_response})")
-        user = None
-        credential_id = webauthn_response.get("rawId")
-        if isinstance(credential_id, str):
-            user = current_app.userdb.get_user_by_credential(credential=credential_id)
-            current_app.logger.debug(f"Found user: {user} for WebAuthn response")
+        user = _lookup_passkey_user(webauthn_response)
+        current_app.logger.debug(f"Found user: {user} for WebAuthn response")
         if not user:
-            current_app.logger.info(f"No user found for WebAuthn credential ID: {credential_id}")
+            current_app.logger.info(f"No user found for WebAuthn credential ID: {webauthn_response.get('rawId')}")
             return error_response(message=IdPMsg.credential_not_found)
     else:
         current_app.logger.debug("MFA auth called without an SSO session or known device")
@@ -174,6 +173,40 @@ def _check_external_mfa(mfa_action: MfaAction, user: User, ref: RequestRef) -> C
         return CheckResult(credential=cred, authn_data=authn)
 
     return None
+
+
+def _lookup_passkey_user(webauthn_response: Mapping[str, Any]) -> IdPUser | None:
+    """
+    The user of a passkey login, when neither an SSO session nor a known device says who it is.
+
+    Only a discoverable credential can answer the challenge for an unknown user, and its response names the user in
+    the user handle. That user must have the presented credential. All other cases, whether the named user exists or
+    not, give None, so that the response does not tell if an eppn exists.
+
+    Nothing is verified here, the signature is checked against the credentials of the returned user afterwards.
+    """
+    try:
+        auth_response = AuthenticationResponse.from_dict(webauthn_response)
+    except (KeyError, TypeError, ValueError):
+        current_app.logger.info("Could not parse the WebAuthn response")
+        return None
+
+    user_handle = auth_response.response.user_handle
+    if not user_handle:
+        current_app.logger.info("No user handle in the WebAuthn response")
+        return None
+
+    try:
+        user = lookup_user(user_handle.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+    # lookup_user also accepts an e-mail address, which is not a user handle
+    if user is None or get_user_handle(user.eppn) != user_handle:
+        return None
+    credentials = fido_tokens.get_user_credentials(user).values()
+    if not any(cred.webauthn.credential_id == auth_response.raw_id for cred in credentials):
+        return None
+    return user
 
 
 def _check_webauthn(
