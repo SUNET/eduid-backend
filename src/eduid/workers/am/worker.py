@@ -25,7 +25,6 @@ def setup_indexes(db_uri: str) -> None:
         "mail-index-v2": {"key": [("mail", 1)], "unique": True, "sparse": True},
         "eppn-index-v1": {"key": [("eduPersonPrincipalName", 1)], "unique": True},
         "norEduPersonNIN-index-v2": {"key": [("norEduPersonNIN", 1)], "unique": True, "sparse": True},
-        "mobile-index-v1": {"key": [("mobile.mobile", 1), ("mobile.verified", 1)]},
         "mailAliases-index-v1": {"key": [("mailAliases.email", 1), ("mailAliases.verified", 1)]},
         # lookups by national identity number, see UserDB.get_users_by_identity
         "identities-number-index-v1": {"key": [("identities.number", 1)]},
