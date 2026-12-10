@@ -15,7 +15,10 @@ MS_MFA = "http://schemas.microsoft.com/claims/multipleauthn"
 
 
 def _make_request(config: dict[str, Any]) -> request:
-    return request(config, {}, None)
+    plugin = request(config, {}, name="accrRequest", base_url="https://satosa.example.org")
+    # SATOSA sets `next` when chaining plugins; a standalone plugin needs a pass-through
+    plugin.next = lambda context, data: data
+    return plugin
 
 
 def _run(plugin: request, requested: list[str], frontend: str) -> State:
